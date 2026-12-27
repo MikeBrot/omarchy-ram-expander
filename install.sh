@@ -11,6 +11,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/omarchy-ram-expander"
 TARGET_USER="${SUDO_USER:-${USER}}"
 TARGET_HOME="$(eval echo "~${TARGET_USER}")"
+WITH_OSS=0
+
+for arg in "$@"; do
+  if [[ "${arg}" == "--with-oss" ]]; then
+    WITH_OSS=1
+  fi
+done
 
 echo "==> [1/6] Prüfe Abhängigkeiten..."
 if ! command -v python3 >/dev/null 2>&1; then
@@ -27,6 +34,15 @@ if ! python3 -c "import tkinter" >/dev/null 2>&1; then
     sudo apt-get install -y python3-tk
   else
     echo "Bitte installiere python3-tk / tk manuell für die GUI."
+  fi
+fi
+
+if [[ ${WITH_OSS} -eq 1 ]]; then
+  echo "==> Installiere empfohlene Open-Source-Module (earlyoom, btop, criu, zram-generator)..."
+  if command -v pacman >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm earlyoom btop criu zram-generator || true
+  elif command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get update && sudo apt-get install -y earlyoom btop criu || true
   fi
 fi
 

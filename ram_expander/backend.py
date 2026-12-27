@@ -640,6 +640,78 @@ class RamExpanderBackend:
         except OSError as exc:
             return ActionResult(ok=False, message=f"memory.reclaim für PID {pid} fehlgeschlagen: {exc}", details=details)
 
+    # ------------------------------------------------------------------
+    # Open-Source Integrations: earlyoom, systemd-oomd, CRIU
+    # ------------------------------------------------------------------
+    def configure_earlyoom(
+        self,
+        enabled: bool,
+        mem_percent: int = 10,
+        swap_percent: int = 15,
+        default_file: Path = Path("/etc/default/earlyoom"),
+    ) -> ActionResult:
+        """Configure and enable/disable earlyoom freeze-protection daemon."""
+        details: list[str] = []
+        if not (2 <= mem_percent <= 50 and 2 <= swap_percent <= 80):
+            return ActionResult(ok=False, message="Schwellenwerte müssen im gültigen Bereich liegen (RAM 2–50%, Swap 2–80%).")
+
+        if enabled:
+            if not self.which_fn("earlyoom"):
+                return ActionResult(
+                    ok=False,
+                    message="earlyoom ist nicht installiert. Auf Omarchy/Arch installieren: sudo pacman -S --needed earlyoom",
+                )
+            try:
+                default_file.parent.mkdir(parents=True, exist_ok=True)
+                args_str = f'-m {mem_percent} -s {swap_percent} -r 60 --avoid "(^|/)(Hyprland|systemd|Xwayland|pipewire)$"'
+                default_file.write_text(f'# Managed by Omarchy RAM Expander\nEARLYOOM_ARGS="{args_str}"\n', encoding="utf-8")
+                details.append(f"Konfiguration geschrieben: {default_file}")
+            except OSError as exc:
+                return ActionResult(ok=False, message=f"Konnte {default_file} nicht schreiben: {exc}", details=details)
+            res = self._run(["systemctl", "enable", "--now", "earlyoom.service"], details)
+            if res.returncode != 0:
+                return ActionResult(ok=False, message=f"earlyoom konnte nicht gestartet werden: {res.stderr}", details=details)
+            return ActionResult(ok=True, message=f"earlyoom Freeze-Schutz aktiv (RAM < {mem_percent}%, Swap < {swap_percent}%).", details=details)
+
+        res = self._run(["systemctl", "disable", "--now", "earlyoom.service"], details)
+        if res.returncode != 0 and "not loaded" not in res.stderr.lower():
+            return ActionResult(ok=False, message=f"earlyoom konnte nicht deaktiviert werden: {res.stderr}", details=details)
+        return ActionResult(ok=True, message="earlyoom Freeze-Schutz deaktiviert.", details=details)
+
+    def set_systemd_oomd(self, enabled: bool) -> ActionResult:
+        """Enable or disable built-in systemd-oomd PSI memory-pressure protection."""
+        details: list[str] = []
+        action = "enable" if enabled else "disable"
+        res = self._run(["systemctl", action, "--now", "systemd-oomd.service"], details)
+        if res.returncode != 0:
+            return ActionResult(ok=False, message=f"systemd-oomd {action} fehlgeschlagen: {res.stderr}", details=details)
+        state = "aktiviert" if enabled else "deaktiviert"
+        return ActionResult(ok=True, message=f"systemd-oomd (PSI-Speicherschutz) wurde {state}.", details=details)
+
+    def criu_dump_process(self, pid: int, dump_dir: str) -> ActionResult:
+        """Checkpoint a process to disk via CRIU (Checkpoint/Restore In Userspace)."""
+        details: list[str] = []
+        if pid <= 1:
+            return ActionResult(ok=False, message="PID <= 1 darf nicht gedumpt werden.")
+        if not self.which_fn("criu"):
+            return ActionResult(ok=False, message="CRIU ist nicht installiert (Arch/Omarchy: sudo pacman -S --needed criu).")
+        out = Path(dump_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        res = self._run(["criu", "dump", "-t", str(pid), "-D", str(out), "--shell-job", "--leave-stopped"], details)
+        if res.returncode != 0:
+            return ActionResult(ok=False, message=f"CRIU-Dump für PID {pid} fehlgeschlagen (GUI/Wayland-Apps nutzen besser Hybrid-Modus): {res.stderr}", details=details)
+        return ActionResult(ok=True, message=f"CRIU-Checkpoint für PID {pid} gespeichert in {out}.", details=details)
+
+    def criu_restore_process(self, dump_dir: str) -> ActionResult:
+        """Restore a previously CRIU-checkpointed process from disk."""
+        details: list[str] = []
+        if not self.which_fn("criu"):
+            return ActionResult(ok=False, message="CRIU ist nicht installiert.")
+        res = self._run(["criu", "restore", "-D", dump_dir, "--shell-job", "-d"], details)
+        if res.returncode != 0:
+            return ActionResult(ok=False, message=f"CRIU-Restore fehlgeschlagen: {res.stderr}", details=details)
+        return ActionResult(ok=True, message=f"CRIU-Container aus {dump_dir} wiederhergestellt.", details=details)
+
 
 def send_signal_smart(pid: int, sig_name: str = "TERM") -> ActionResult:
     """Try sending a signal directly as current user; fall back to pkexec/ram-expander-ctl on PermissionError."""
@@ -780,6 +852,21 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     p_reclaim = sub.add_parser("reclaim-proc", help="Reclaim cold RAM pages of a frozen process via cgroup v2")
     p_reclaim.add_argument("--pid", type=int, required=True)
+
+    p_early = sub.add_parser("earlyoom-set", help="Enable/configure or disable earlyoom freeze protection")
+    p_early.add_argument("--state", choices=("enable", "disable"), required=True)
+    p_early.add_argument("--mem-percent", type=int, default=10)
+    p_early.add_argument("--swap-percent", type=int, default=15)
+
+    p_oomd = sub.add_parser("oomd-set", help="Enable or disable systemd-oomd")
+    p_oomd.add_argument("--state", choices=("enable", "disable"), required=True)
+
+    p_cdump = sub.add_parser("criu-dump", help="Dump process checkpoint via CRIU")
+    p_cdump.add_argument("--pid", type=int, required=True)
+    p_cdump.add_argument("--dump-dir", required=True)
+
+    p_crest = sub.add_parser("criu-restore", help="Restore process checkpoint via CRIU")
+    p_crest.add_argument("--dump-dir", required=True)
     return parser
 
 
@@ -834,6 +921,18 @@ def main(argv: list[str] | None = None) -> int:
         result = backend.drop_caches()
     elif args.command == "reclaim-proc":
         result = backend.reclaim_process(pid=args.pid)
+    elif args.command == "earlyoom-set":
+        result = backend.configure_earlyoom(
+            enabled=(args.state == "enable"),
+            mem_percent=args.mem_percent,
+            swap_percent=args.swap_percent,
+        )
+    elif args.command == "oomd-set":
+        result = backend.set_systemd_oomd(enabled=(args.state == "enable"))
+    elif args.command == "criu-dump":
+        result = backend.criu_dump_process(pid=args.pid, dump_dir=args.dump_dir)
+    elif args.command == "criu-restore":
+        result = backend.criu_restore_process(dump_dir=args.dump_dir)
     else:
         result = ActionResult(ok=False, message=f"Unbekannter Befehl: {args.command}")
 

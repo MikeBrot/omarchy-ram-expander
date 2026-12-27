@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import shutil
 import subprocess
 import sys
 import threading
@@ -18,9 +19,12 @@ from .system_info import (
     StorageTarget,
     SystemSnapshot,
     collect_snapshot,
+    detect_oss_integrations,
     format_bytes,
     format_duration,
+    group_processes_by_program,
     list_processes,
+    read_memory_pressure,
     read_runtime_stats,
 )
 
@@ -435,6 +439,7 @@ class RamExpanderGUI:
         self.lbl_runtime_info.pack(side="left", fill="x", expand=True)
 
         ttk.Button(rt_bar, text="🧹 Linux-Caches leeren", command=self._drop_caches).pack(side="right")
+        ttk.Button(rt_bar, text="📊 btop", command=self._launch_btop).pack(side="right", padx=(0, 6))
 
         # Filter & Sort Controls
         ctrl = tk.Frame(self.tab_tasks, bg=PALETTE["panel"])
@@ -450,8 +455,8 @@ class RamExpanderGUI:
             fg=PALETTE["fg"],
             insertbackground=PALETTE["fg"],
             bd=0,
-            width=28,
-        ).pack(side="left", padx=(6, 14), ipady=4)
+            width=24,
+        ).pack(side="left", padx=(6, 12), ipady=4)
 
         tk.Label(ctrl, text="Sortierung:", bg=PALETTE["panel"], fg=PALETTE["muted"]).pack(side="left")
         self.task_sort_var = tk.StringVar(value="RAM ↓")
@@ -460,10 +465,24 @@ class RamExpanderGUI:
             textvariable=self.task_sort_var,
             values=("RAM ↓", "Swap ↓", "CPU % ↓", "Laufzeit ↓", "Name A–Z", "PID ↑"),
             state="readonly",
-            width=14,
+            width=12,
         )
         sort_combo.pack(side="left", padx=(6, 10))
         sort_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_sort_combo())
+
+        self.task_group_pss_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            ctrl,
+            text="Nach Programm gruppieren (PSS / ps_mem)",
+            variable=self.task_group_pss_var,
+            command=self._render_task_rows,
+            bg=PALETTE["panel"],
+            fg=PALETTE["green"],
+            selectcolor=PALETTE["surface"],
+            activebackground=PALETTE["panel"],
+            activeforeground=PALETTE["green"],
+            cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
 
         ttk.Button(ctrl, text="↻ Prozesse laden", command=self._refresh_tasks).pack(side="right")
 
@@ -738,9 +757,19 @@ class RamExpanderGUI:
         self.lbl_boot_status = tk.Label(left, text="Status: wird geprüft...", bg=PALETTE["card"], fg=PALETTE["muted"])
         self.lbl_boot_status.pack(anchor="w", pady=(4, 8))
         boot_btns = tk.Frame(left, bg=PALETTE["card"])
-        boot_btns.pack(fill="x")
+        boot_btns.pack(fill="x", pady=(0, 14))
         ttk.Button(boot_btns, text="Auto-Start aktivieren", style="Accent.TButton", command=lambda: self._set_boot(True)).pack(side="left")
         ttk.Button(boot_btns, text="Deaktivieren", command=lambda: self._set_boot(False)).pack(side="left", padx=(8, 0))
+
+        tk.Label(left, text="Open-Source Freeze-Schutz (earlyoom & systemd-oomd)", bg=PALETTE["card"], fg=PALETTE["accent"], font=("Sans", 11, "bold")).pack(anchor="w")
+        self.lbl_oss_status = tk.Label(left, text="Prüfe installierte OSS-Module...", bg=PALETTE["card"], fg=PALETTE["muted"], font=("Sans", 9), justify="left")
+        self.lbl_oss_status.pack(anchor="w", pady=(4, 8))
+        oss_btns = tk.Frame(left, bg=PALETTE["card"])
+        oss_btns.pack(fill="x")
+        ttk.Button(oss_btns, text="earlyoom EIN", style="Accent.TButton", command=lambda: self._set_earlyoom(True)).pack(side="left")
+        ttk.Button(oss_btns, text="earlyoom AUS", command=lambda: self._set_earlyoom(False)).pack(side="left", padx=(6, 0))
+        ttk.Button(oss_btns, text="systemd-oomd EIN", command=lambda: self._set_oomd(True)).pack(side="left", padx=(10, 0))
+        ttk.Button(oss_btns, text="AUS", command=lambda: self._set_oomd(False)).pack(side="left", padx=(4, 0))
 
         # Right: Widget & Waybar/Hyprland Integration
         right = tk.Frame(container, bg=PALETTE["card"], padx=14, pady=14)
@@ -866,6 +895,18 @@ class RamExpanderGUI:
 
         boot_txt = "Aktiviert (SSD-Swap, zRAM & Tuning starten automatisch)" if snap.boot_service_enabled else "Deaktiviert (Änderungen gelten bis zum Neustart)"
         self.lbl_boot_status.config(text=f"Status: {boot_txt}", fg=PALETTE["green"] if snap.boot_service_enabled else PALETTE["muted"])
+
+        oss = detect_oss_integrations()
+        self.lbl_oss_status.config(
+            text=(
+                f"earlyoom: {'AKTIV' if oss.earlyoom_active else ('Installiert (AUS)' if oss.earlyoom_installed else 'Nicht inst.')}  ·  "
+                f"systemd-oomd: {'AKTIV' if oss.systemd_oomd_active else 'AUS'}\n"
+                f"btop: {'✓' if oss.btop_installed else '—'}  ·  CRIU: {'✓' if oss.criu_installed else '—'}  ·  "
+                f"zram-generator: {'✓' if oss.zram_generator_installed else '—'}  ·  ananicy-cpp: {'AKTIV' if oss.ananicy_active else '—'}"
+            ),
+            fg=PALETTE["green"] if (oss.earlyoom_active or oss.systemd_oomd_active) else PALETTE["muted"],
+        )
+
         self._refresh_tasks()
         self._refresh_ram_manager()
 
@@ -988,12 +1029,13 @@ class RamExpanderGUI:
 
     def _refresh_tasks(self) -> None:
         rt = read_runtime_stats()
+        psi = read_memory_pressure()
         self.lbl_runtime_info.config(
             text=(
-                f"System-Laufzeit: {format_duration(int(rt.uptime_seconds))}  ·  "
-                f"Load: {rt.load_1m:.2f} / {rt.load_5m:.2f} / {rt.load_15m:.2f}  ·  "
-                f"CPU-Kerne: {rt.cpu_count}  ·  "
-                f"Tasks: {rt.running_tasks} aktiv / {rt.total_tasks} gesamt"
+                f"Laufzeit: {format_duration(int(rt.uptime_seconds))}  ·  "
+                f"Load: {rt.load_1m:.2f}/{rt.load_5m:.2f}/{rt.load_15m:.2f}  ·  "
+                f"PSI-Mem: {psi.some_avg10:.1f}%  ·  "
+                f"Tasks: {rt.running_tasks}/{rt.total_tasks}"
             )
         )
         self._processes = list_processes(limit=150, sort_by=self._task_sort_by)
@@ -1005,6 +1047,28 @@ class RamExpanderGUI:
 
         for row in self.task_tree.get_children():
             self.task_tree.delete(row)
+
+        if self.task_group_pss_var.get():
+            groups = group_processes_by_program(self._processes)
+            for g in groups:
+                if query and query not in g.name.lower():
+                    continue
+                self.task_tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        g.pids[0] if g.pids else 0,
+                        f"{g.name} ({g.process_count}×)",
+                        "Gruppiert",
+                        f"{g.cpu_percent:.1f}%",
+                        f"{format_bytes(g.pss_bytes)} (PSS)",
+                        format_bytes(g.swap_bytes) if g.swap_bytes > 0 else "0 B",
+                        "—",
+                        "—",
+                        f"{g.process_count} Inst.",
+                    ),
+                )
+            return
 
         reselect_id = None
         for p in self._processes:
@@ -1030,6 +1094,29 @@ class RamExpanderGUI:
 
         if reselect_id:
             self.task_tree.selection_set(reselect_id)
+
+    def _set_earlyoom(self, enabled: bool) -> None:
+        state = "enable" if enabled else "disable"
+        self._run_async_ctl(["earlyoom-set", "--state", state, "--mem-percent", "10", "--swap-percent", "15"], f"earlyoom ({state})")
+
+    def _set_oomd(self, enabled: bool) -> None:
+        state = "enable" if enabled else "disable"
+        self._run_async_ctl(["oomd-set", "--state", state], f"systemd-oomd ({state})")
+
+    def _launch_btop(self) -> None:
+        if not shutil.which("btop"):
+            messagebox.showinfo("btop nicht installiert", "Installiere btop auf Omarchy/Arch mit:\nsudo pacman -S --needed btop")
+            return
+        for term in ("xdg-terminal-exec", "kitty", "alacritty", "foot", "ghostty", "wezterm", "xterm"):
+            if shutil.which(term):
+                try:
+                    cmd = [term, "btop"] if term == "xdg-terminal-exec" else [term, "-e", "btop"]
+                    subprocess.Popen(cmd)
+                    self._log(f"btop gestartet via {term}.")
+                    return
+                except OSError:
+                    continue
+        messagebox.showinfo("Kein Terminal gefunden", "Starte 'btop' direkt in deinem Omarchy-Terminal.")
 
     def _selected_task_pid(self, silent: bool = False) -> int | None:
         sel = self.task_tree.selection()

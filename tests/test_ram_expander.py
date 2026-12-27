@@ -355,3 +355,53 @@ def test_ram_manager_freeze_container_and_resume(tmp_path: Path) -> None:
     assert any("movetoworkspace 2,address:0x55a1" in " ".join(c) for c in hypr_calls)
     assert not archive.exists()
     assert engine.list_frozen_instances() == []
+
+
+def test_oss_integrations_psi_pss_earlyoom_and_criu(tmp_path: Path) -> None:
+    from ram_expander.system_info import ProcessInfo, group_processes_by_program, read_memory_pressure
+
+    psi_file = tmp_path / "memory"
+    psi_file.write_text(
+        "some avg10=12.50 avg60=4.20 avg300=1.00 total=1000\n"
+        "full avg10=2.10 avg60=0.80 avg300=0.20 total=200\n",
+        encoding="utf-8",
+    )
+    psi = read_memory_pressure(psi_path=psi_file)
+    assert psi.some_avg10 == 12.5
+    assert psi.full_avg10 == 2.1
+
+    procs = [
+        ProcessInfo(101, "mike", "firefox", "firefox", "S", 3.0, 200 * 1024**2, 20 * 1024**2, 100),
+        ProcessInfo(102, "mike", "firefox", "firefox", "S", 2.5, 150 * 1024**2, 10 * 1024**2, 95),
+        ProcessInfo(201, "mike", "code", "code", "S", 1.0, 100 * 1024**2, 0, 50),
+    ]
+    groups = group_processes_by_program(procs, pss_lookup_fn=lambda pid: 120 * 1024**2 if pid in (101, 102) else 90 * 1024**2)
+    assert groups[0].name == "firefox"
+    assert groups[0].process_count == 2
+    assert groups[0].pss_bytes == 240 * 1024**2
+    assert groups[0].swap_bytes == 30 * 1024**2
+
+    executed: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> CommandResult:
+        executed.append(cmd)
+        return CommandResult(cmd=cmd, returncode=0)
+
+    backend = RamExpanderBackend(
+        runner=fake_runner,
+        config_path=tmp_path / "cfg.json",
+        which_fn=lambda name: f"/usr/bin/{name}",
+    )
+    early_cfg = tmp_path / "earlyoom"
+    assert backend.configure_earlyoom(True, mem_percent=10, swap_percent=15, default_file=early_cfg).ok is True
+    assert "-m 10 -s 15" in early_cfg.read_text(encoding="utf-8")
+    assert ["systemctl", "enable", "--now", "earlyoom.service"] in executed
+
+    assert backend.set_systemd_oomd(True).ok is True
+    assert ["systemctl", "enable", "--now", "systemd-oomd.service"] in executed
+
+    dump_dir = tmp_path / "criu_dump"
+    assert backend.criu_dump_process(4210, str(dump_dir)).ok is True
+    assert any(cmd[:2] == ["criu", "dump"] for cmd in executed)
+    assert backend.criu_restore_process(str(dump_dir)).ok is True
+    assert any(cmd[:2] == ["criu", "restore"] for cmd in executed)

@@ -732,6 +732,155 @@ def list_processes(limit: int = 120, sort_by: str = "ram") -> list[ProcessInfo]:
     return items[:limit]
 
 
+@dataclass
+class MemoryPressure:
+    """Linux PSI (Pressure Stall Information) from /proc/pressure/memory."""
+
+    some_avg10: float = 0.0
+    some_avg60: float = 0.0
+    full_avg10: float = 0.0
+    full_avg60: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ProgramMemoryGroup:
+    """Aggregated real memory consumption per program (inspired by ps_mem using PSS + Swap)."""
+
+    name: str
+    process_count: int
+    pids: list[int]
+    pss_bytes: int
+    rss_bytes: int
+    swap_bytes: int
+    cpu_percent: float
+
+    @property
+    def total_bytes(self) -> int:
+        return (self.pss_bytes or self.rss_bytes) + self.swap_bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["total_bytes"] = self.total_bytes
+        return data
+
+
+@dataclass
+class OssIntegrationsStatus:
+    """Availability and active status of integrated open-source Linux tools."""
+
+    earlyoom_installed: bool = False
+    earlyoom_active: bool = False
+    systemd_oomd_active: bool = False
+    criu_installed: bool = False
+    btop_installed: bool = False
+    zram_generator_installed: bool = False
+    ananicy_active: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def read_memory_pressure(psi_path: Path = Path("/proc/pressure/memory")) -> MemoryPressure:
+    """Read Linux PSI memory pressure averages."""
+    mp = MemoryPressure()
+    try:
+        for line in psi_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            kind = parts[0]
+            kv = {}
+            for token in parts[1:]:
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    try:
+                        kv[k] = float(v)
+                    except ValueError:
+                        pass
+            if kind == "some":
+                mp.some_avg10 = kv.get("avg10", 0.0)
+                mp.some_avg60 = kv.get("avg60", 0.0)
+            elif kind == "full":
+                mp.full_avg10 = kv.get("avg10", 0.0)
+                mp.full_avg60 = kv.get("avg60", 0.0)
+    except OSError:
+        pass
+    return mp
+
+
+def read_process_pss_bytes(pid: int, proc_root: Path = Path("/proc")) -> int:
+    """Read Proportional Set Size (Pss) in bytes from /proc/<pid>/smaps_rollup (0 if inaccessible)."""
+    rollup = proc_root / str(pid) / "smaps_rollup"
+    try:
+        for line in rollup.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("Pss:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+                break
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def group_processes_by_program(
+    processes: list[ProcessInfo],
+    pss_lookup_fn=read_process_pss_bytes,
+) -> list[ProgramMemoryGroup]:
+    """Group processes by program name and sum real PSS (fallback RSS) + Swap + CPU (ps_mem style)."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for p in processes:
+        entry = buckets.setdefault(
+            p.name,
+            {"pids": [], "pss": 0, "rss": 0, "swap": 0, "cpu": 0.0},
+        )
+        pss = pss_lookup_fn(p.pid) if pss_lookup_fn is not None else 0
+        entry["pids"].append(p.pid)
+        entry["pss"] += pss if pss > 0 else p.rss_bytes
+        entry["rss"] += p.rss_bytes
+        entry["swap"] += p.swap_bytes
+        entry["cpu"] += p.cpu_percent
+
+    groups = [
+        ProgramMemoryGroup(
+            name=name,
+            process_count=len(data["pids"]),
+            pids=data["pids"],
+            pss_bytes=data["pss"],
+            rss_bytes=data["rss"],
+            swap_bytes=data["swap"],
+            cpu_percent=round(data["cpu"], 1),
+        )
+        for name, data in buckets.items()
+    ]
+    groups.sort(key=lambda g: (g.total_bytes, g.pss_bytes), reverse=True)
+    return groups
+
+
+def _is_systemd_active(unit: str) -> bool:
+    try:
+        proc = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, check=False, timeout=2)
+        return proc.returncode == 0 and proc.stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def detect_oss_integrations() -> OssIntegrationsStatus:
+    """Detect installed and active open-source memory/monitoring integrations."""
+    return OssIntegrationsStatus(
+        earlyoom_installed=shutil.which("earlyoom") is not None,
+        earlyoom_active=_is_systemd_active("earlyoom.service"),
+        systemd_oomd_active=_is_systemd_active("systemd-oomd.service"),
+        criu_installed=shutil.which("criu") is not None,
+        btop_installed=shutil.which("btop") is not None,
+        zram_generator_installed=Path("/usr/lib/systemd/system-generators/zram-generator").exists(),
+        ananicy_active=_is_systemd_active("ananicy-cpp.service"),
+    )
+
+
 def collect_snapshot() -> SystemSnapshot:
     """Collect a complete live SystemSnapshot."""
     targets = discover_storage_targets()

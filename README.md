@@ -28,13 +28,21 @@ Eigenständiges Linux-Programm & Desktop-/Statusbar-Widget (optimiert für **Oma
   - **Floating Desktop-Widget (`ram-expander --widget`)**: Kompaktes Always-on-Top-Widget mit Live-RAM/Swap-Balken, Schnellzugriff auf Manager, Container (`󰍛 Container`), Taskmanager (`⏱ Tasks`) und USB-Auswurf.
   - **Waybar / Quickshell Statusbar-Modul (`ram-expander --waybar`)**: Liefert Live-JSON mit effektivem Gesamt-RAM (`󰍛 6.4/12.0G (+4.0G)`) und Detail-Tooltip.
 
+- **Open-Source Freeze-Schutz & Monitoring (`v1.1.0`):**
+  - **earlyoom & systemd-oomd**: Ein-Klick-Aktivierung gegen System-Hänger bei vollem RAM inkl. Schutz für Hyprland/systemd/PipeWire.
+  - **Linux PSI Memory Pressure** (`/proc/pressure/memory`) live im Taskmanager.
+  - **PSS-Gruppierung pro Programm (wie `ps_mem`)**: Zeigt den echten physischen RAM + Swap gruppiert pro App (z. B. `firefox (12×)`).
+  - **CRIU-Checkpoint-Backend** (`ram-expander-ctl criu-dump` / `criu-restore`) & **`📊 btop`-Schnellstart** direkt aus dem Taskmanager.
+
 ## Installation auf Omarchy Linux
 
 ```bash
+git clone https://github.com/MikeBrot/omarchy-ram-expander.git
 cd omarchy-ram-expander
-chmod +x install.sh uninstall.sh
-./install.sh
+./install.sh --with-oss
 ```
+
+*(Ohne `--with-oss` wird nur die App installiert; mit `--with-oss` werden zusätzlich `earlyoom`, `btop`, `criu` und `zram-generator` Omarchy-konform via `pacman -S --needed` eingerichtet.)*
 
 Danach direkt startbar über:
 - **Omarchy Launcher (`Super + Space`)** → `Omarchy RAM Expander`
