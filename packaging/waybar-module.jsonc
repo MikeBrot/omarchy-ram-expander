@@ -1,0 +1,8 @@
+// Füge "custom/ram-expander" zu "modules-right" in ~/.config/waybar/config.jsonc hinzu:
+"custom/ram-expander": {
+  "exec": "ram-expander --waybar",
+  "return-type": "json",
+  "interval": 3,
+  "on-click": "ram-expander --gui",
+  "on-click-right": "ram-expander --widget"
+}

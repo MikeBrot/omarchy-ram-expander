@@ -1,0 +1,9 @@
+[project]
+name = "omarchy-ram-expander"
+version = "1.0.0"
+description = "Omarchy Linux RAM Expander (zRAM, Btrfs-safe SSD swap, USB swap + Floating/Waybar Widgets)"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

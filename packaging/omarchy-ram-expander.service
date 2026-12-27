@@ -1,0 +1,12 @@
+[Unit]
+Description=Omarchy RAM Expander Boot Profile (SSD Swap, zRAM & VM Tuning)
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ram-expander-ctl apply-boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

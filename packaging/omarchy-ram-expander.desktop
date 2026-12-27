@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Omarchy RAM Expander
+GenericName=RAM-Erweiterung (SSD / USB / zRAM)
+Comment=System-RAM über SSD (Btrfs-sicher), USB-Speicher & zRAM erweitern
+Exec=/usr/local/bin/ram-expander --gui
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;Utility;
+Keywords=ram;swap;zram;usb;ssd;memory;omarchy;
